@@ -410,14 +410,16 @@ func TestFetchFilesBeforePlaceSkippedOnHashMismatch(t *testing.T) {
 }
 
 // 钩子出错：中止落盘、错误上抛，分片保留供续传——下一次下载能从分片末尾接着来
-// （retype 的旧目录移除失败时，替代文件与旧副本的状态都由这条路径兜住）
+// （retype 的旧目录移除失败时，替代文件与旧副本的状态都由这条路径兜住）。
+// 用只读权限 0444 测：BeforePlace 必须在 ApplyPerm(partialPath) 之前执行，
+// 否则失败后留下的只读分片在下次续传用 O_WRONLY 打开会报 EACCES 卡死
 func TestDownloadFileBeforePlaceErrorKeepsPartialForResume(t *testing.T) {
 	big := bytes.Repeat([]byte("xyz"), (2<<20)/3) // 2 MiB > resumeMinSize：分片带元数据
 	setupFetchRoot(t, map[string][]byte{"f.bin": big})
 	fc := connectFetch(t, 0)
 
 	hookErr := errors.New("old copy is busy")
-	_, err := fc.DownloadFile("f.bin", 0o644, func() error { return hookErr })
+	_, err := fc.DownloadFile("f.bin", 0o444, func() error { return hookErr })
 	if err == nil || !strings.Contains(err.Error(), "removing the old copy") || !strings.Contains(err.Error(), hookErr.Error()) {
 		t.Fatalf("want the hook error wrapped around placement abort, got %v", err)
 	}
@@ -428,13 +430,19 @@ func TestDownloadFileBeforePlaceErrorKeepsPartialForResume(t *testing.T) {
 	if _, serr := os.Stat(metaPath); serr != nil {
 		t.Errorf("partial meta must be kept too: %v", serr)
 	}
-	// 分片已完整（钩子在校验通过后触发），续传只需补零字节即完成落盘
-	hash, err := fc.DownloadFile("f.bin", 0o644, nil)
+	// 分片已完整（钩子在校验通过后触发）且仍可写，续传只需补零字节即完成落盘
+	hash, err := fc.DownloadFile("f.bin", 0o444, nil)
 	if err != nil || hash != blake3Hex(big) {
 		t.Fatalf("resume after hook error: hash %q err %v", hash, err)
 	}
-	if got, rerr := os.ReadFile(filepath.Join(config.StartPath, "f.bin")); rerr != nil || !bytes.Equal(got, big) {
+	full := filepath.Join(config.StartPath, "f.bin")
+	if got, rerr := os.ReadFile(full); rerr != nil || !bytes.Equal(got, big) {
 		t.Errorf("final file: %d bytes, %v", len(got), rerr)
+	}
+	if tree.PermKnown() {
+		if fi, serr := os.Stat(full); serr != nil || fi.Mode().Perm() != 0o444 {
+			t.Errorf("final perm: %v, %v (want 444)", fi.Mode().Perm(), serr)
+		}
 	}
 }
 

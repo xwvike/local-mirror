@@ -791,17 +791,19 @@ func receiveFile(conn net.Conn, fs fileSession) (string, error) {
 			if err := safety.VerifyNoSymlinkComponents(config.StartPath, filePath); err != nil {
 				return "", fmt.Errorf("refusing to write %s: %w", filePath, err)
 			}
-			if err := tree.ApplyPerm(partialPath, false, perm); err != nil {
-				log.Warnf("failed to set permissions %o on %s: %v", perm, filePath, err)
-			}
 			// retype（目录→文件）：旧目录只在这里、即替代文件已通过整文件哈希校验
 			// 并通过符号链接复验之后才移除——此前任何一步失败（磁盘满、404、连接
-			// 中断、哈希不符），旧副本都原样保留。移除成功后 placeFile 的 rename
-			// 才能覆盖这个路径（rename 盖不住目录）。失败则中止落盘、分片保留供续传
+			// 中断、哈希不符），旧副本都原样保留。必须在 ApplyPerm(partialPath)
+			// 之前调用：上游文件可能是只读权限（如 0444），若先改分片权限再回调失败，
+			// 留下的只读分片下次续传用 O_WRONLY 打开会报 EACCES 卡死。移除成功后
+			// 再套权限并 placeFile 落盘（rename 盖不住目录）
 			if fs.BeforePlace != nil {
 				if err := fs.BeforePlace(); err != nil {
 					return "", fmt.Errorf("removing the old copy before replacing %s: %w", filePath, err)
 				}
+			}
+			if err := tree.ApplyPerm(partialPath, false, perm); err != nil {
+				log.Warnf("failed to set permissions %o on %s: %v", perm, filePath, err)
 			}
 			if err := placeFile(partialPath, fullPath); err != nil {
 				return "", fmt.Errorf("error renaming partial file to %s: %w", fullPath, err)

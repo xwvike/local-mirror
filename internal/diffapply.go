@@ -55,7 +55,7 @@ func createNodeFromDiff(v DiffResult, hash string) *tree.Node {
 var errQueued = errors.New("queued for batched download")
 
 // fileQueue 一个目录里待批量下载的文件。对端支持 FeatureFetchBatch 时 getDirectory 先处理完
-// 目录里的其余各项（删除、建目录、权限、类型互换的移除），把要下载的文件攒在这里一次取回；
+// 目录里的其余各项（删除、建目录、权限、文件→目录的类型互换），把要下载的文件攒在这里一次取回；
 // 同一目录的各项路径互不相同，推迟下载不改变任何一项的结果
 type fileQueue []DiffResult
 
@@ -284,14 +284,15 @@ func retypeCleanup(v DiffResult) func() error {
 	}
 }
 
-// chmodDrifted 判定文件的 chmod 差异是否与本地缓存漂移：目标缺失、不是普通文件，
-// 或磁盘 size/mtime 与数据库记录不符。chmod 差异的上游哈希必与库中节点一致
-// （内容没变、只变了权限——FindDifferences 里 modify 优先于 chmod），size+mtime
-// 相符即可认定本地副本仍是上游内容，只改权限就是对的；任一不符则内容存疑，
+// chmodDrifted 判定文件的 chmod 差异是否与本地缓存漂移：目标缺失、不是普通文件、
+// 缓存哈希处于 racy 窗口（同 BuildFileTree，粗精度 mtime 下不能凭 size+mtime 信任
+// 内容未变），或磁盘 size/mtime 与数据库记录不符。chmod 差异的上游哈希必与库中节点一致
+// （内容没变、只变了权限——FindDifferences 里 modify 优先于 chmod），上述条件均满足
+// 即可认定本地副本仍是上游内容，只改权限就是对的；任一不符则内容存疑，
 // 必须回落重新下载，不能改完权限就记为已同步
 func chmodDrifted(v DiffResult, full string) bool {
 	node, err := tree.GetNodeByPath(v.Path)
-	if err != nil || node == nil {
+	if err != nil || node == nil || node.HashRacy {
 		return true
 	}
 	fi, err := os.Lstat(full)

@@ -99,10 +99,15 @@ func TestChmodRecoversDeletedFile(t *testing.T) {
 	}
 }
 
-// 未漂移的文件 chmod：不重新下载，权限改到上游值、DB 同步更新
+// 未漂移的文件 chmod：不重新下载，权限改到上游值、DB 同步更新。
+// mtime 推到过去再建树，避免落在 HashRacy 窗口内
 func TestChmodAppliesPermWithoutDownload(t *testing.T) {
 	root := setupDeleteRoot(t, nil)
 	writeDeleteFixture(t, root, "f")
+	settled := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(root, "f"), settled, settled); err != nil {
+		t.Fatal(err)
+	}
 	if err := tree.BuildFileTree(root); err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +134,47 @@ func TestChmodAppliesPermWithoutDownload(t *testing.T) {
 	}
 	if node.Mode != 0o600 {
 		t.Errorf("node mode %o, want 600", node.Mode)
+	}
+}
+
+// 缓存哈希处于 HashRacy 窗口内（粗精度 mtime 下同尺寸、同 mtime 改写无法凭 stat 区分）：
+// chmod 不能凭 size+mtime 放行并把 HashRacy 清零，必须回落重新下载
+func TestChmodRedownloadsRacyFile(t *testing.T) {
+	root := setupDeleteRoot(t, nil)
+	writeDeleteFixture(t, root, "f")
+	f := filepath.Join(root, "f")
+	racyMT := time.Now().Truncate(2 * time.Second)
+	if err := os.Chtimes(f, racyMT, racyMT); err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.BuildFileTree(root); err != nil {
+		t.Fatal(err)
+	}
+	node0, err := tree.GetNodeByPath("f")
+	if err != nil || !node0.HashRacy {
+		t.Fatalf("expected racy hash node: %+v, %v", node0, err)
+	}
+	// 同尺寸、同 mtime 篡改（模拟粗精度文件系统上的 racy-clean 改写）
+	if err := os.WriteFile(f, []byte("evil content!"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(f, racyMT, racyMT); err != nil {
+		t.Fatal(err)
+	}
+
+	content := []byte("local content")
+	dl := &fakeDownloader{content: map[string][]byte{"f": content}}
+	v := DiffResult{Path: "f", Name: "f", Action: "chmod", Hash: node0.Hash, Size: 13, Mode: 0o600}
+	var b tree.Batch
+	if err := processDiffItem(v, dl, &b, nil); err != nil {
+		t.Fatalf("processDiffItem: %v", err)
+	}
+	if len(dl.calls) != 1 || dl.calls[0] != "f" {
+		t.Fatalf("racy file must be re-downloaded on chmod, calls %v", dl.calls)
+	}
+	b.Commit()
+	if got, err := os.ReadFile(f); err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("tampered racy file must be replaced: %q, %v", got, err)
 	}
 }
 
