@@ -323,6 +323,8 @@ directory covers its whole subtree. Matching is case-sensitive.
   the source ignores is missing upstream because it is ignored, not because it was
   deleted. On the sink, never downloaded and never deleted. Either way, adding a
   pattern later does not remove what the sink already has.
+  With `--allow-delete`, deleting or replacing a non-ignored parent directory
+  removes its entire local subtree, including ignored entries inside it.
 - Sinks older than v2.10.2 do not know the source's ignores: with `--allow-delete`
   they delete their own copies of whatever the source ignores (including the
   default ignores below, new in v2.10). **Upgrade sinks before sources.** The

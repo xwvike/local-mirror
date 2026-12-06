@@ -68,9 +68,11 @@ func FindDifferences(a, b []tree.Node) []DiffResult {
 		// 下钻进该目录后比对其**内容**得出（那里文件才显示为 create/delete），不靠目录自身的
 		// size。目录没有 modify，只有 create/delete/retype/chmod。
 		action := ""
+		// 上游哈希已知而本地缺失时，内容尚未验证，必须下载。
+		// 否则可能只 chmod，就把上游哈希登记给本地的错误内容。
 		if !nodeA.IsDir &&
 			(nodeA.Size != nodeB.Size ||
-				(nodeA.Hash != "" && nodeB.Hash != "" && nodeA.Hash != nodeB.Hash)) {
+				(nodeA.Hash != "" && nodeA.Hash != nodeB.Hash)) {
 			action = "modify"
 		} else if modeDiffers(nodeA, nodeB) {
 			action = "chmod"

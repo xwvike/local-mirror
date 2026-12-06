@@ -85,6 +85,7 @@ func processDiffItem(v DiffResult, fileClient *network.FileClient, b *tree.Batch
 			log.Errorf("refusing to delete out-of-root path: %v", err)
 			return nil
 		}
+		// 父目录本身已被删除时，镜像端整棵移除，包括其中被忽略的子项。
 		if err := os.RemoveAll(full); err != nil {
 			return err
 		}
@@ -99,6 +100,11 @@ func processDiffItem(v DiffResult, fileClient *network.FileClient, b *tree.Batch
 			warnRetypeOnce(v.Path)
 			return nil
 		}
+		// 替代文件不可读时保留旧副本，不能先删后才发现无法下载。
+		if !v.IsDir && v.Hash == "" {
+			warnUnreadableOnce(v.Path)
+			return nil
+		}
 		full, err := safety.SafeResolve(config.StartPath, v.Path)
 		if err != nil {
 			log.Errorf("refusing to retype out-of-root path: %v", err)
@@ -109,13 +115,8 @@ func processDiffItem(v DiffResult, fileClient *network.FileClient, b *tree.Batch
 			return err
 		}
 		b.Delete(v.Path)
-		// 建新类型：目录直接建，文件走正常下载（上游哈希缺失同 create 分支跳过）
 		if v.IsDir {
 			return processDirectoryDiff(v, b)
-		}
-		if v.Hash == "" {
-			warnUnreadableOnce(v.Path)
-			return nil
 		}
 		return downloadFile(v, fileClient, b, q)
 
