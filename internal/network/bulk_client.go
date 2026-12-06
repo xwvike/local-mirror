@@ -134,10 +134,12 @@ func FindBulkResume() (string, uint64) {
 	return "", 0
 }
 
-// FetchFile 批量下载中的一个文件。Perm 同 DownloadFile 的 perm（上游权限位，0 = 未知）
+// FetchFile 批量下载中的一个文件。Perm 同 DownloadFile 的 perm（上游权限位，0 = 未知）。
+// BeforePlace 同 DownloadFile 的同名参数：哈希校验通过后、落盘前回调（retype 移除旧目录用）
 type FetchFile struct {
-	Path string
-	Perm uint32
+	Path        string
+	Perm        uint32
+	BeforePlace func() error
 }
 
 // FetchFiles 增量同步的批量下载（需对端支持，见 SupportsFetchBatch）：一个请求取回整组文件，
@@ -209,7 +211,7 @@ func (c *FileClient) FetchFiles(files []FetchFile, done func(i int, hash string,
 				return fail(k, fmt.Errorf("%w: fetch entry %q (kind %d, offset %d) does not match request %q (offset %d)",
 					appError.ErrConnection, e.Path, e.Kind, e.Offset, f.Path, p.offset))
 			}
-			hash, err := receiveRequested(conn, f.Path, f.Perm, p.offset, p.prev, e.SessionID, e.Size, e.FileHash)
+			hash, err := receiveRequested(conn, f.Path, f.Perm, p.offset, p.prev, e.SessionID, e.Size, e.FileHash, f.BeforePlace)
 			if err != nil && errors.Is(err, appError.ErrConnection) {
 				return fail(k, err)
 			}

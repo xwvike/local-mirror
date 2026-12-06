@@ -142,7 +142,8 @@ func TestFetchQueuedConnectionErrorAttribution(t *testing.T) {
 	}
 }
 
-// processDiffItem 在批量模式下只排队文件；类型互换先移除旧类型，再把新文件排队
+// processDiffItem 在批量模式下只排队文件；类型互换（目录→文件）也只排队——
+// 旧目录要等替代文件通过校验后才移除（见 retypeCleanup），排队时原样保留
 func TestProcessDiffItemQueuesFiles(t *testing.T) {
 	setupFetchQueueRoot(t)
 	allow := true
@@ -164,8 +165,16 @@ func TestProcessDiffItemQueuesFiles(t *testing.T) {
 	if err := processDiffItem(retype, nil, &b, &q); !errors.Is(err, errQueued) {
 		t.Fatalf("retype: want errQueued, got %v", err)
 	}
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("retype must keep the old directory until the replacement is verified: %v", err)
+	}
+	if cleanup := retypeCleanup(retype); cleanup == nil {
+		t.Error("retype must carry a before-place cleanup hook")
+	} else if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(old); !os.IsNotExist(err) {
-		t.Errorf("retype must remove the old directory before the download is queued: %v", err)
+		t.Errorf("the cleanup hook must remove the old directory: %v", err)
 	}
 	if len(q) != 2 || q[0].Path != "new.txt" || q[1].Path != "x" {
 		t.Errorf("queue %+v", q)

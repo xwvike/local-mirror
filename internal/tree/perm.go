@@ -20,6 +20,11 @@ func PermOf(fi fs.FileInfo) uint32 {
 	return uint32(fi.Mode().Perm())
 }
 
+// PermKnown 当前平台是否具有 Unix 权限语义。PermOf 的 0 有两种含义：
+// Windows 上恒为 0，那是"未知"；Unix 上 0 是真实权限（被 chmod 0000 的
+// 文件/目录）。需要区分两者的调用方用它判断，不要拿 0 当"未知"
+func PermKnown() bool { return runtime.GOOS != "windows" }
+
 // EffectiveMode 汇端落地后应呈现的权限（比对与 rollup 都以它为准）：
 // 未知仍为 0；目录并上 dirOwnerBits
 func EffectiveMode(isDir bool, mode uint32) uint32 {

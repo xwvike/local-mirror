@@ -540,8 +540,11 @@ func drainFileSession(conn net.Conn) error {
 }
 
 // perm 为上游权限位（0 = 未知，沿用旧行为的默认权限）。已知时分片以 0600 创建、
-// 落盘前再改成上游权限：传输中的私密文件不会对本机其他用户可读
-func (c *FileClient) DownloadFile(filePath string, perm uint32) (string, error) {
+// 落盘前再改成上游权限：传输中的私密文件不会对本机其他用户可读。
+// beforePlace 在分片通过整文件哈希校验、通过符号链接复验之后、落到最终位置之前回调
+// （retype 的旧目录移除挂在它上：旧副本必须等到替代文件确认可用才移除，见
+// app.retypeCleanup）。回调出错则不落盘、分片保留供续传，旧副本原样无恙
+func (c *FileClient) DownloadFile(filePath string, perm uint32, beforePlace func() error) (string, error) {
 	// filePath 来自服务端下发的目录树，属不可信输入：拼接后必须仍在同步根内。
 	// 越界（如 "../../etc/x"）直接拒绝，绝不向服务端发起请求、也绝不落盘，
 	// 否则服务端可借此把内容写到同步目录外的任意位置
@@ -586,14 +589,15 @@ func (c *FileClient) DownloadFile(filePath string, perm uint32) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("%w: failed to decode file response: %v", appError.ErrConnection, err)
 	}
-	return receiveRequested(conn, filePath, perm, offset, prevMeta, fileResponse.SessionID, fileResponse.FileSize, fileResponse.FileHash)
+	return receiveRequested(conn, filePath, perm, offset, prevMeta, fileResponse.SessionID, fileResponse.FileSize, fileResponse.FileHash, beforePlace)
 }
 
 // receiveRequested 接收一个按汇端请求开始的文件会话（单文件请求与批量下载共用）。
 // offset/prevMeta 是发请求时据本地分片算出的续传起点与其记录的服务端指纹；
-// id/size/startHash 来自源端的应答（FileResponse 或批量下载的文件条目）
+// id/size/startHash 来自源端的应答（FileResponse 或批量下载的文件条目）；
+// beforePlace 透传给 receiveFile，在哈希校验通过后、落盘前回调（见 DownloadFile）
 func receiveRequested(conn net.Conn, filePath string, perm uint32, offset uint64, prevMeta *partialMeta,
-	id [16]byte, size uint64, startHash [32]byte) (string, error) {
+	id [16]byte, size uint64, startHash [32]byte, beforePlace func() error) (string, error) {
 	serverHash := fmt.Sprintf("%x", startHash)
 
 	// 续传有效性：分片记录的服务端文件指纹必须与本次响应一致，
@@ -609,7 +613,7 @@ func receiveRequested(conn net.Conn, filePath string, perm uint32, offset uint64
 	}
 
 	return receiveFile(conn, fileSession{Path: filePath, Perm: perm, ID: id, Size: size,
-		StartHash: serverHash, Offset: offset, Resume: resume})
+		StartHash: serverHash, Offset: offset, Resume: resume, BeforePlace: beforePlace})
 }
 
 // fileSession 一次已由服务端开始发送的文件会话（FileResponse 或推送条目之后紧跟 FileData/FileComplete）
@@ -622,6 +626,10 @@ type fileSession struct {
 	Offset    uint64 // 本次数据流的起始偏移
 	Resume    bool   // 是否接在已有分片之后
 	Bulk      bool   // 首次全量推送中：分片元数据记下路径，中断后据此续推
+	// BeforePlace 哈希校验通过、符号链接复验之后、分片换到最终位置之前回调。
+	// retype（目录→文件）用它移除旧目录：rename 盖不住目录，旧目录必须在此之前
+	// 消失；而此前任何一步失败，旧副本都原样保留。nil = 无需回调
+	BeforePlace func() error
 }
 
 // drainAfter 在数据流开始前遇到本地错误时排空该会话，保持连接可复用；排空失败按连接错误上报
@@ -785,6 +793,15 @@ func receiveFile(conn net.Conn, fs fileSession) (string, error) {
 			}
 			if err := tree.ApplyPerm(partialPath, false, perm); err != nil {
 				log.Warnf("failed to set permissions %o on %s: %v", perm, filePath, err)
+			}
+			// retype（目录→文件）：旧目录只在这里、即替代文件已通过整文件哈希校验
+			// 并通过符号链接复验之后才移除——此前任何一步失败（磁盘满、404、连接
+			// 中断、哈希不符），旧副本都原样保留。移除成功后 placeFile 的 rename
+			// 才能覆盖这个路径（rename 盖不住目录）。失败则中止落盘、分片保留供续传
+			if fs.BeforePlace != nil {
+				if err := fs.BeforePlace(); err != nil {
+					return "", fmt.Errorf("removing the old copy before replacing %s: %w", filePath, err)
+				}
 			}
 			if err := placeFile(partialPath, fullPath); err != nil {
 				return "", fmt.Errorf("error renaming partial file to %s: %w", fullPath, err)

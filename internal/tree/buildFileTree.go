@@ -286,9 +286,12 @@ func BuildFileTree(path string) error {
 				reusedHashes++
 			}
 			// 纯汇端的权限以上游为准（记的是最近应用的上游值），不从磁盘回读；
-			// 磁盘被本地改过则按上游改回
-			if mode == 0 || !config.ServesDownstream() {
-				if mode != 0 && !config.ServesDownstream() {
+			// 磁盘被本地改过则按上游改回。注意 mode == 0 有两种含义：无 Unix
+			// 权限语义的平台（Windows）上 PermOf 恒返回 0，那是"未知"，无从
+			// 改回；Unix 上 0 是真实权限（被 chmod 0000 的条目），恰恰要改回
+			// 上游值——按平台区分，不能拿 0 当"未知"
+			if !PermKnown() || !config.ServesDownstream() {
+				if PermKnown() && !config.ServesDownstream() {
 					restorePerm(fullPath, relPath, info.IsDir(), mode, old.Mode)
 				}
 				mode = old.Mode

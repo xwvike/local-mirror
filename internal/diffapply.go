@@ -59,8 +59,14 @@ var errQueued = errors.New("queued for batched download")
 // 同一目录的各项路径互不相同，推迟下载不改变任何一项的结果
 type fileQueue []DiffResult
 
+// fileDownloader 单文件下载能力（*network.FileClient 实现；单测可替换）
+type fileDownloader interface {
+	DownloadFile(path string, perm uint32, beforePlace func() error) (string, error)
+	ConnectionClose()
+}
+
 // downloadFile 下载一个文件：q 非空时只排进批量下载，否则当场逐个下载
-func downloadFile(v DiffResult, fileClient *network.FileClient, b *tree.Batch, q *fileQueue) error {
+func downloadFile(v DiffResult, fileClient fileDownloader, b *tree.Batch, q *fileQueue) error {
 	if q != nil {
 		*q = append(*q, v)
 		return errQueued
@@ -70,7 +76,7 @@ func downloadFile(v DiffResult, fileClient *network.FileClient, b *tree.Batch, q
 
 // processDiffItem handles a single diff item (file or directory).
 // q 非空时文件下载排进批量下载并返回 errQueued（见 fileQueue）
-func processDiffItem(v DiffResult, fileClient *network.FileClient, b *tree.Batch, q *fileQueue) error {
+func processDiffItem(v DiffResult, fileClient fileDownloader, b *tree.Batch, q *fileQueue) error {
 	switch v.Action {
 	case "delete":
 		// 默认不删除：仅增量同步，本地多余文件保留。
@@ -105,19 +111,24 @@ func processDiffItem(v DiffResult, fileClient *network.FileClient, b *tree.Batch
 			warnUnreadableOnce(v.Path)
 			return nil
 		}
-		full, err := safety.SafeResolve(config.StartPath, v.Path)
-		if err != nil {
-			log.Errorf("refusing to retype out-of-root path: %v", err)
-			return nil
-		}
-		// RemoveAll 对文件和目录（含子树）都适用；随后清掉本地树里的旧节点及其子树
-		if err := os.RemoveAll(full); err != nil {
-			return err
-		}
-		b.Delete(v.Path)
 		if v.IsDir {
+			// 文件→目录：目录建在既有文件上会失败，只能先移除旧文件
+			full, err := safety.SafeResolve(config.StartPath, v.Path)
+			if err != nil {
+				log.Errorf("refusing to retype out-of-root path: %v", err)
+				return nil
+			}
+			// RemoveAll 对文件和目录（含子树）都适用；随后清掉本地树里的旧节点及其子树
+			if err := os.RemoveAll(full); err != nil {
+				return err
+			}
+			b.Delete(v.Path)
 			return processDirectoryDiff(v, b)
 		}
+		// 目录→文件：不预删。旧副本必须活到替代文件通过磁盘空间预检、下载与整
+		// 文件哈希校验为止——其间任何一步失败（盘满、404、连接中断、哈希不符）
+		// 旧目录都原样保留。移除挂在下载回调上（retypeCleanup：校验通过后、落盘
+		// 前执行），DB 的 Delete 也推迟到 fileDownloaded 里、Add 之前
 		return downloadFile(v, fileClient, b, q)
 
 	case "chmod":
@@ -125,6 +136,20 @@ func processDiffItem(v DiffResult, fileClient *network.FileClient, b *tree.Batch
 		if err != nil {
 			log.Errorf("refusing to chmod out-of-root path: %v", err)
 			return nil
+		}
+		if !v.IsDir && chmodDrifted(v, full) {
+			// 磁盘内容与本地缓存对不上（目标缺失、非普通文件、size/mtime 不符）：
+			// 不能只改权限就记为已同步——那会把漂移的磁盘状态（含被篡改的内容与
+			// mtime）绑定上游哈希，洗白成本地已同步。回落重新下载：校验与入库
+			// 一并纠正内容和权限
+			return downloadFile(v, fileClient, b, q)
+		}
+		if v.IsDir {
+			if fi, lerr := os.Lstat(full); lerr != nil || !fi.IsDir() {
+				// 目标缺失或已不是目录：写库会记下一个不存在的目录节点。跳过，
+				// 下一轮扫描重新检出、自愈
+				return nil
+			}
 		}
 		applyPerm(full, v)
 		hash := v.Hash
@@ -224,7 +249,7 @@ func checkDiskSpace(v DiffResult, free uint64) error {
 	return nil
 }
 
-func processFileDiff(v DiffResult, fileClient *network.FileClient, b *tree.Batch) error {
+func processFileDiff(v DiffResult, fileClient fileDownloader, b *tree.Batch) error {
 	// 磁盘空间预检：不够就不发请求、不写分片，返回 ErrDiskFull 由调用方
 	// 按目录聚合提示。探测失败（极少见）时放行，交给写入时的兜底识别
 	if free, ferr := utils.DiskFree(config.StartPath); ferr == nil {
@@ -233,12 +258,47 @@ func processFileDiff(v DiffResult, fileClient *network.FileClient, b *tree.Batch
 		}
 	}
 
-	hash, err := fileClient.DownloadFile(v.Path, v.Mode)
+	hash, err := fileClient.DownloadFile(v.Path, v.Mode, retypeCleanup(v))
 	if err != nil {
 		return downloadFailed(v, err, fileClient)
 	}
 	fileDownloaded(v, hash, b)
 	return nil
+}
+
+// retypeCleanup 返回目录→文件类型互换的落盘前回调（其余差异返回 nil）：替代文件
+// 通过整文件哈希校验与符号链接复验之后、换到最终位置之前，把旧目录整棵移除。
+// rename 盖不住目录，旧目录必须在 placeFile 之前消失；而在此之前任何一步失败，
+// 旧目录都原样保留——旧副本只在替代文件确认可用后才让位。移除失败则中止落盘、
+// 分片保留供续传，旧目录同样无恙
+func retypeCleanup(v DiffResult) func() error {
+	if v.Action != "retype" || v.IsDir {
+		return nil
+	}
+	return func() error {
+		full, err := safety.SafeResolve(config.StartPath, v.Path)
+		if err != nil {
+			return err
+		}
+		return os.RemoveAll(full)
+	}
+}
+
+// chmodDrifted 判定文件的 chmod 差异是否与本地缓存漂移：目标缺失、不是普通文件，
+// 或磁盘 size/mtime 与数据库记录不符。chmod 差异的上游哈希必与库中节点一致
+// （内容没变、只变了权限——FindDifferences 里 modify 优先于 chmod），size+mtime
+// 相符即可认定本地副本仍是上游内容，只改权限就是对的；任一不符则内容存疑，
+// 必须回落重新下载，不能改完权限就记为已同步
+func chmodDrifted(v DiffResult, full string) bool {
+	node, err := tree.GetNodeByPath(v.Path)
+	if err != nil || node == nil {
+		return true
+	}
+	fi, err := os.Lstat(full)
+	if err != nil || !fi.Mode().IsRegular() {
+		return true
+	}
+	return uint64(fi.Size()) != node.Size || !fi.ModTime().Equal(node.ModTime)
 }
 
 // downloadFailed 归类一个文件的下载失败，返回交给调用方单项处理的错误（nil = 视为已处理）
@@ -267,6 +327,12 @@ func fileDownloaded(v DiffResult, hash string, b *tree.Batch) {
 	// 重启校准时不会因时间戳不符而误判为已变化
 	applyModTime(v)
 
+	// 目录→文件类型互换：先清掉库里旧目录节点及其子树，再写新文件节点。
+	// Batch.Commit 按序执行、Add 对同路径 upsert 复用节点 ID——不先删的话，
+	// 旧目录的子节点会挂在新文件节点下成为孤儿
+	if v.Action == "retype" && !v.IsDir {
+		b.Delete(v.Path)
+	}
 	b.Add(createNodeFromDiff(v, hash), true)
 	status.RecordFile(v.Path, v.Size)
 	log.Infof("File downloaded successfully: %s", v.Path)
@@ -307,7 +373,7 @@ func fetchQueued(fileClient fileFetcher, q fileQueue, b *tree.Batch, handle func
 			}
 			need += v.Size
 			admitted = append(admitted, v)
-			files = append(files, network.FetchFile{Path: v.Path, Perm: v.Mode})
+			files = append(files, network.FetchFile{Path: v.Path, Perm: v.Mode, BeforePlace: retypeCleanup(v)})
 		}
 
 		var abort error

@@ -4,8 +4,9 @@ package utils
 
 import "golang.org/x/sys/windows"
 
-// DiskFree 返回 path 所在卷上当前用户可用的字节数
-func DiskFree(path string) (uint64, error) {
+// DiskFree 返回 path 所在卷上当前用户可用的字节数。测试可替换，
+// 用来模拟磁盘满场景
+var DiskFree = func(path string) (uint64, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return 0, err

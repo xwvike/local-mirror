@@ -249,8 +249,14 @@ func CheckSyncSafety(root string, allowCritical bool) (bool, error) {
 // 每个文件仅在首次覆盖时复制一次，系统/配置文件通常很小，代价可接受。
 // rel 由调用方保证已经过 SafeJoin 校验（在同步根内）。
 func SnapshotBeforeOverwrite(root, rel, fullPath string) error {
-	if _, err := os.Stat(fullPath); err != nil {
+	info, err := os.Stat(fullPath)
+	if err != nil {
 		return nil // 新文件，无需备份
+	}
+	if info.IsDir() {
+		// retype（目录→文件）：目标位置是旧目录，整文件快照不适用；
+		// 旧目录由 retype 流程在替代文件校验通过后整棵移除（--allow-delete 治理）
+		return nil
 	}
 	backupPath := filepath.Join(root, ".local-mirror", "backups", filepath.FromSlash(rel))
 	if _, err := os.Stat(backupPath); err == nil {
